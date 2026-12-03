@@ -582,11 +582,13 @@ def compute_pb_grid(
         book = book0_m
         net_divs: List[float] = []
         for idx in range(5):
-            ni = book * roe
+            # Clamp book at 0 so negative book equity × negative ROE never creates phantom positive earnings
+            eff_book = max(0.0, book)
+            ni = eff_book * roe
             gross_div_tot = max(0.0, ni * payout)
             gross_div_ps = gross_div_tot / shares_schedule[idx]
             net_divs.append(max(0.0, gross_div_ps * (1.0 - wht) - adr_fee))
-            book = book + ni - gross_div_tot - annual_bb_m
+            book = max(0.0, eff_book + ni - gross_div_tot - annual_bb_m)
         return book, net_divs
 
     def _solve_pb_cell(
@@ -732,8 +734,8 @@ def compute_four_state_summary(
 ) -> Dict[str, Any]:
     """Compute Phase 4–5 distribution stats, dated Expected IRR, ±10 pp shift & Asymmetry Ratio."""
     entry = float(entry_price_usd)
-    if entry <= 0:
-        return {"error": "entry_price_usd must be > 0."}
+    if not math.isfinite(entry) or entry <= 0:
+        return {"error": "entry_price_usd must be finite and > 0."}
 
     states_in = {
         "catastrophe": catastrophe,
@@ -741,15 +743,42 @@ def compute_four_state_summary(
         "base": base,
         "bull": bull,
     }
-    probs = {k: float(v["probability_pct"]) / 100.0 for k, v in states_in.items()}
+    probs: Dict[str, float] = {}
+    for k, v in states_in.items():
+        if not isinstance(v, dict) or "probability_pct" not in v:
+            return {"error": f"State '{k}' must be an object with 'probability_pct'."}
+        raw_p = v["probability_pct"]
+        if isinstance(raw_p, bool):
+            return {"error": f"{k}.probability_pct must be a number in [0, 100]."}
+        p_pct = float(raw_p)
+        if not math.isfinite(p_pct) or not (0.0 <= p_pct <= 100.0):
+            return {"error": f"{k}.probability_pct={p_pct} must be between 0 and 100."}
+        probs[k] = p_pct / 100.0
+
     prob_sum = sum(probs.values())
     if abs(prob_sum - 1.0) > 1e-4:
         return {"error": f"Probabilities must sum to 100% (got {prob_sum * 100:.2f}%)."}
 
+    raw_ev_yr = catastrophe.get("event_year")
+    if raw_ev_yr is None or isinstance(raw_ev_yr, bool):
+        return {"error": "catastrophe.event_year is required and must be an integer 1..5 (e.g. 3 for Year 3)."}
+    try:
+        ev_yr_float = float(raw_ev_yr)
+        t_cat_valid = int(ev_yr_float)
+        if not math.isfinite(ev_yr_float) or ev_yr_float != t_cat_valid or not (1 <= t_cat_valid <= 5):
+            return {
+                "error": (
+                    f"catastrophe.event_year={raw_ev_yr!r} must be a projection year integer 1..5 "
+                    "(e.g. 3 for Year 3), not a calendar year."
+                )
+            }
+    except (TypeError, ValueError):
+        return {"error": f"catastrophe.event_year={raw_ev_yr!r} must be an integer 1..5."}
+
     def _build_cf_vector(name: str, cfg: Dict[str, Any]) -> Tuple[List[float], int]:
         vec = [-entry, 0.0, 0.0, 0.0, 0.0, 0.0]
         if name == "catastrophe":
-            t_cat = max(1, min(5, int(cfg.get("event_year", 2))))
+            t_cat = t_cat_valid
             prior_divs = [float(x) for x in (cfg.get("prior_net_dividends_usd") or [])]
             for idx, d in enumerate(prior_divs):
                 yr = idx + 1

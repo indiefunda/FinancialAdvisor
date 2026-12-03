@@ -1456,7 +1456,7 @@ def _compute_multiple_band(df: Any, preferred_cols: Sequence[str], min_year: int
         return None
     cols = list(df.columns)
     val_col = next((c for c in preferred_cols if c in cols), None)
-    date_col = next((c for c in ("report_date", "date", "period_end_date") if c in cols), None)
+    date_col = next((c for c in ("report_date", "price_report_date", "date", "period_end_date") if c in cols), None)
     if not val_col:
         return None
 
@@ -1509,13 +1509,13 @@ def generate_valuation_pack(
     fx_rate, fx_dt, fx_src = fetch_spot_fx_rate(currency, "USD", session=fx_session)
 
     mcap_val, mcap_dt = _latest_value(_safe_call(t, "market_capitalization"), ["market_capitalization", "market_cap"])
-    ev_val, _ = _latest_value(_safe_call(t, "enterprise_value"), ["enterprise_value", "ev"])
+    ev_val, ev_dt = _latest_value(_safe_call(t, "enterprise_value"), ["enterprise_value", "ev"])
     pe_df = _safe_call(t, "ttm_pe")
     pb_df = _safe_call(t, "pb_ratio")
     ps_df = _safe_call(t, "ps_ratio")
-    pe_val, _ = _latest_value(pe_df, ["ttm_pe", "pe"])
-    pb_val, _ = _latest_value(pb_df, ["pb_ratio", "pb"])
-    ps_val, _ = _latest_value(ps_df, ["ps_ratio", "ps"])
+    pe_val, pe_dt = _latest_value(pe_df, ["ttm_pe", "pe"])
+    pb_val, pb_dt = _latest_value(pb_df, ["pb_ratio", "pb"])
+    ps_val, ps_dt = _latest_value(ps_df, ["ps_ratio", "ps"])
 
     _emit(f"Extracting quarterly & annual financial statements for {clean}...")
     q_inc = _safe_call(t, "quarterly_income_statement")
@@ -1593,10 +1593,10 @@ def generate_valuation_pack(
         f"| Implied Shares Outstanding (Market Cap / Price) | {_fmt_money(implied_tradable_shares) if implied_tradable_shares is not None else 'not provided'} | `[Derived: Market Cap / Close Price — verify Class A+B diluted count in filing]` |",
         f"| Spot FX (`1 {currency} -> USD`) | {f'{fx_rate:.6f}' if fx_rate is not None else 'not provided'} | `[Market Data: {fx_src or 'unavailable'}, {fx_dt or 'n/a'}]` |",
         f"| Market Cap (USD) | {_fmt_money(mcap_val, 'USD')} | `[Market Data: DefeatBeta, {mcap_dt or 'n/a'}]` |",
-        f"| Enterprise Value (USD) | {_fmt_money(ev_val, 'USD')} | `[Market Data: DefeatBeta, {mcap_dt or 'n/a'}]` |",
-        f"| TTM P/E | {_fmt_num(pe_val, 2, 'x')} | `[Market Data: DefeatBeta, {mcap_dt or 'n/a'}]` |",
-        f"| Price / Book (P/B) | {_fmt_num(pb_val, 2, 'x')} | `[Market Data: DefeatBeta, {mcap_dt or 'n/a'}]` |",
-        f"| Price / Sales (P/S) | {_fmt_num(ps_val, 2, 'x')} | `[Market Data: DefeatBeta, {mcap_dt or 'n/a'}]` |",
+        f"| Enterprise Value (USD) | {_fmt_money(ev_val, 'USD')} | `[Market Data: DefeatBeta, {ev_dt or mcap_dt or 'n/a'}]` |",
+        f"| TTM P/E | {_fmt_num(pe_val, 2, 'x')} | `[Market Data: DefeatBeta, {pe_dt or mcap_dt or 'n/a'}]` |",
+        f"| Price / Book (P/B) | {_fmt_num(pb_val, 2, 'x')} | `[Market Data: DefeatBeta, {pb_dt or mcap_dt or 'n/a'}]` |",
+        f"| Price / Sales (P/S) | {_fmt_num(ps_val, 2, 'x')} | `[Market Data: DefeatBeta, {ps_dt or mcap_dt or 'n/a'}]` |",
         "",
     ]
     if fx_guidance_note:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -146,10 +146,10 @@ def extract_valuation_summary(markdown_text: str) -> Optional[Dict[str, Any]]:
 
 
 def strip_valuation_summary_tag(markdown_text: str) -> str:
-    """Remove the hidden `valuation-summary-json` comment cleanly from anywhere in the memo."""
+    """Remove all hidden `valuation-summary-json` comments cleanly from anywhere in the memo."""
     if not markdown_text:
         return markdown_text
-    return _VALUATION_SUMMARY_RE.sub("\n\n", markdown_text, count=1).strip()
+    return _VALUATION_SUMMARY_RE.sub("\n\n", markdown_text).strip()
 
 
 @dataclass
@@ -321,6 +321,7 @@ class AnalysisResult:
     cache_hit_tokens: int = 0
     estimated_cost_usd: float = 0.0
     saved_path: Optional[Path] = None
+    truncated_notes: List[str] = field(default_factory=list)
 
 
 def estimate_tokens(text: str) -> int:
@@ -417,13 +418,16 @@ def list_dossier_files(ticker: str, data_root: Path = DEFAULT_DATA_ROOT) -> List
 
 def build_dossier_context(
     files: Sequence[DossierFile],
-    max_chars_per_file: int = 160_000,
+    max_chars_per_file: int = 450_000,
     max_total_chars: int = 1_800_000,
 ) -> Tuple[str, List[str]]:
     """Read selected dossier files into a single structured context block.
 
     DeepSeek's 1M-token window fits ~3–4M characters; capping total context at
     1.8M chars (~450k tokens) leaves generous room for conversation & reasoning.
+    When an individual filing exceeds `cap`, a 40% head + 60% tail split is used
+    so BOTH front risk/business disclosures AND back-of-filing audited financial
+    statements & footnotes (Item 8 / Item 18) are preserved.
     """
     blocks: List[str] = []
     truncated_notes: List[str] = []
@@ -445,8 +449,19 @@ def build_dossier_context(
         remaining = max_total_chars - used_chars
         cap = min(max_chars_per_file, remaining)
         if len(text) > cap:
-            text = text[:cap] + "\n\n[... truncated to fit context budget ...]"
-            truncated_notes.append(f"Truncated `{df.rel_label}` to {cap:,} chars")
+            orig_len = len(text)
+            if cap >= 2_000:
+                head_len = int(cap * 0.40)
+                tail_len = cap - head_len
+                text = (
+                    text[:head_len]
+                    + f"\n\n[... middle {orig_len - cap:,} chars omitted to fit context budget; "
+                    + "financial statements & footnotes at end of filing preserved below ...]\n\n"
+                    + text[-tail_len:]
+                )
+            else:
+                text = text[:cap] + "\n\n[... truncated to fit context budget ...]"
+            truncated_notes.append(f"Trimmed `{df.rel_label}` ({orig_len:,} → {cap:,} chars, head+tail preserved)")
 
         blocks.append(f"===== FILE: {df.rel_label} ({df.category}) =====\n{text}")
         used_chars += len(text)
@@ -874,7 +889,7 @@ def run_workflow_analysis(
     if not files:
         raise ValueError(f"Select at least one local document for {clean} before running DeepSeek.")
 
-    dossier_text, _ = build_dossier_context(files)
+    dossier_text, trunc_notes = build_dossier_context(files)
     wf = ANALYSIS_WORKFLOWS.get(workflow_id)
     if custom_prompt and custom_prompt.strip():
         user_task = custom_prompt.strip()
@@ -947,6 +962,7 @@ def run_workflow_analysis(
         cache_hit_tokens=usage["cache_hit_tokens"],
         estimated_cost_usd=cost,
         saved_path=saved_path,
+        truncated_notes=trunc_notes,
     )
 
 

@@ -337,8 +337,21 @@ def resolve_ticker_to_cik(
     return _TICKER_CIK_CACHE.get(clean) or _TICKER_CIK_CACHE.get(clean.replace(".", "-"))
 
 
+def _decode_http_text(resp: Any) -> str:
+    """Decode HTTP response bytes as UTF-8 first to avoid ISO-8859-1 mojibake on SEC HTML."""
+    raw_bytes = getattr(resp, "content", None)
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            enc = getattr(resp, "apparent_encoding", None) or "latin-1"
+            return raw_bytes.decode(enc, errors="replace")
+    txt = getattr(resp, "text", "")
+    return txt if isinstance(txt, str) else ""
+
+
 class _SecHtmlToMarkdown(HTMLParser):
-    """Lightweight, zero-dependency HTML/iXBRL-to-Markdown converter preserving SEC financial tables."""
+    """Lightweight, zero-dependency HTML/iXBRL-to-Markdown converter preserving SEC financial tables (including nested tables)."""
 
     _SKIP_TAGS = {"script", "style", "head", "title", "noscript", "ix:hidden", "ix:header"}
     _BLOCK_TAGS = {"p", "div", "section", "article", "blockquote", "hr", "pre"}
@@ -348,10 +361,11 @@ class _SecHtmlToMarkdown(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
         self._out: List[str] = []
-        self._in_table = 0
-        self._cur_rows: List[List[str]] = []
-        self._cur_row: Optional[List[str]] = None
-        self._cur_cell: Optional[List[str]] = None
+        # Stack of table frames: {"rows": List[List[str]], "row": Optional[List[str]], "cell": Optional[List[str]]}
+        self._table_stack: List[Dict[str, Any]] = []
+
+    def _top_table(self) -> Optional[Dict[str, Any]]:
+        return self._table_stack[-1] if self._table_stack else None
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
@@ -362,25 +376,27 @@ class _SecHtmlToMarkdown(HTMLParser):
             return
 
         if t == "table":
-            if self._in_table == 0:
-                self._cur_rows = []
-            self._in_table += 1
-        elif t == "tr" and self._in_table > 0:
-            self._cur_row = []
-        elif t in ("td", "th") and self._cur_row is not None:
-            self._cur_cell = []
-        elif self._cur_cell is not None:
-            if t == "br":
-                self._cur_cell.append(" ")
-        else:
-            if t in self._HEADING_TAGS:
-                self._out.append(f"\n\n{self._HEADING_TAGS[t]} ")
-            elif t == "li":
-                self._out.append("\n- ")
-            elif t in self._BLOCK_TAGS:
-                self._out.append("\n\n")
-            elif t == "br":
-                self._out.append("\n")
+            self._table_stack.append({"rows": [], "row": None, "cell": None})
+            return
+
+        top = self._top_table()
+        if top is not None:
+            if t == "tr":
+                top["row"] = []
+            elif t in ("td", "th") and top["row"] is not None:
+                top["cell"] = []
+            elif top["cell"] is not None and t in ("br", "p", "div"):
+                top["cell"].append(" ")
+            return
+
+        if t in self._HEADING_TAGS:
+            self._out.append(f"\n\n{self._HEADING_TAGS[t]} ")
+        elif t == "li":
+            self._out.append("\n- ")
+        elif t in self._BLOCK_TAGS:
+            self._out.append("\n\n")
+        elif t == "br":
+            self._out.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -390,29 +406,44 @@ class _SecHtmlToMarkdown(HTMLParser):
         if self._skip_depth > 0:
             return
 
-        if t in ("td", "th") and self._cur_cell is not None and self._cur_row is not None:
-            cell_txt = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip().replace("|", "\\|")
-            self._cur_row.append(cell_txt)
-            self._cur_cell = None
-        elif t == "tr" and self._cur_row is not None:
-            if any(c for c in self._cur_row):
-                self._cur_rows.append(self._cur_row)
-            self._cur_row = None
-        elif t == "table" and self._in_table > 0:
-            self._in_table -= 1
-            if self._in_table == 0 and self._cur_rows:
-                self._flush_table(self._cur_rows)
-                self._cur_rows = []
-        elif self._cur_cell is None and t in self._HEADING_TAGS:
+        top = self._top_table()
+        if top is not None:
+            if t in ("td", "th") and top["cell"] is not None and top["row"] is not None:
+                cell_txt = re.sub(r"\s+", " ", "".join(top["cell"])).strip().replace("|", "\\|")
+                top["row"].append(cell_txt)
+                top["cell"] = None
+            elif t == "tr" and top["row"] is not None:
+                if any(c for c in top["row"]):
+                    top["rows"].append(top["row"])
+                top["row"] = None
+            elif t == "table":
+                finished = self._table_stack.pop()
+                rows = finished["rows"]
+                parent = self._top_table()
+                if rows:
+                    if parent is None:
+                        self._flush_table(rows)
+                    elif parent["cell"] is not None:
+                        # Nested table inside a layout cell: preserve flattened row text cleanly
+                        flat = " ; ".join(" ".join(c for c in r if c) for r in rows if any(r))
+                        if flat:
+                            parent["cell"].append(f" {flat} ")
+                    else:
+                        self._flush_table(rows)
+            return
+
+        if t in self._HEADING_TAGS:
             self._out.append("\n\n")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0 or not data:
             return
         cleaned = data.replace("\xa0", " ")
-        if self._cur_cell is not None:
-            self._cur_cell.append(cleaned)
-        elif self._in_table == 0:
+        top = self._top_table()
+        if top is not None:
+            if top["cell"] is not None:
+                top["cell"].append(cleaned)
+        else:
             self._out.append(cleaned)
 
     def _flush_table(self, rows: List[List[str]]) -> None:
@@ -670,7 +701,7 @@ def _download_via_sec_edgar_api(
             time.sleep(0.12)
             idx_resp = http.get(f"{base_url}/{accession}-index.htm", headers=headers, timeout=25)
             if idx_resp.status_code == 200:
-                for dt_code, fname in _parse_sec_index_documents(idx_resp.text):
+                for dt_code, fname in _parse_sec_index_documents(_decode_http_text(idx_resp)):
                     if is_useful_document(dt_code, allowed_cover_forms=allowed_covers):
                         doc_targets.append((dt_code, fname))
         except Exception:
@@ -683,15 +714,16 @@ def _download_via_sec_edgar_api(
             try:
                 time.sleep(0.12)
                 doc_resp = http.get(f"{base_url}/{doc_filename}", headers=headers, timeout=45)
-                if doc_resp.status_code != 200 or not doc_resp.text:
+                doc_text = _decode_http_text(doc_resp) if doc_resp.status_code == 200 else ""
+                if doc_resp.status_code != 200 or not doc_text:
                     if not first_http_err:
                         first_http_err = f"HTTP {doc_resp.status_code} fetching {doc_filename}"
                     result.skipped_unparseable += 1
                     continue
                 md_text = (
-                    doc_resp.text.strip()
+                    doc_text.strip()
                     if doc_filename.lower().endswith(".txt")
-                    else html_to_markdown(doc_resp.text)
+                    else html_to_markdown(doc_text)
                 )
                 if not md_text:
                     result.skipped_unparseable += 1
@@ -807,8 +839,8 @@ def download_and_convert_sec_filings(
         raw_total += 1
         meta = submission.metadata.content
         sub_type = (meta.get("type") or "").upper()
-        period = meta.get("period", "") or ""
-        filing_date = meta.get("filing-date", "") or ""
+        period = meta.get("period") or meta.get("report_date") or ""
+        filing_date = meta.get("filing-date") or meta.get("filing_date") or ""
         accession = str(
             meta.get("accession-number")
             or meta.get("accession_number")

@@ -1721,9 +1721,185 @@ def test_datamule_document_without_markdown_attr_converts_via_content(tmp_path: 
     assert "| Rev | 3,088 |" in body
 
 
+def test_audit_bugfixes_regression_suite(tmp_path: Path):
+    # Bug #1: build_dossier_context preserves BOTH head AND tail (Item 18 financial statements) on large filings
+    big_file = tmp_path / "YB - 20-F FY 2025.md"
+    big_file.write_text("HEAD_RISK_FACTORS " + ("x" * 10_000) + " TAIL_ITEM18_FINANCIALS", encoding="utf-8")
+    from ai_analyst import DossierFile
+    ctx, notes = build_dossier_context(
+        [DossierFile("DataFromDataMule_markdown/YB - 20-F FY 2025.md", big_file, "SEC Filing", big_file.stat().st_size)],
+        max_chars_per_file=4_000,
+    )
+    assert "HEAD_RISK_FACTORS" in ctx
+    assert "TAIL_ITEM18_FINANCIALS" in ctx
+    assert len(notes) == 1 and "head+tail preserved" in notes[0]
 
+    # Bug #11: strip_valuation_summary_tag removes ALL duplicate tags (not just count=1)
+    dup_md = 'Part 1\n<!-- valuation-summary-json {"a":1} -->\nPart 2\n<!-- valuation-summary-json {"b":2} -->\n'
+    assert "valuation-summary-json" not in strip_valuation_summary_tag(dup_md)
 
+    # Bug #2: compute_four_state_summary rejects calendar event_year (2029) & negative probabilities
+    valid_surv = {"probability_pct": 30, "terminal_price_usd": 20.0}
+    bad_yr = compute_four_state_summary(
+        entry_price_usd=10.0,
+        catastrophe={"probability_pct": 10, "event_year": 2029, "recovery_per_share_usd": 2.0},
+        bear=valid_surv,
+        base={"probability_pct": 40, "terminal_price_usd": 25.0},
+        bull={"probability_pct": 20, "terminal_price_usd": 35.0},
+    )
+    assert "error" in bad_yr and "1..5" in bad_yr["error"]
 
+    bad_prob = compute_four_state_summary(
+        entry_price_usd=10.0,
+        catastrophe={"probability_pct": -10, "event_year": 3, "recovery_per_share_usd": 2.0},
+        bear={"probability_pct": 30, "terminal_price_usd": 12.0},
+        base={"probability_pct": 60, "terminal_price_usd": 25.0},
+        bull={"probability_pct": 20, "terminal_price_usd": 35.0},
+    )
+    assert "error" in bad_prob and "between 0 and 100" in bad_prob["error"]
 
+    # Bug #8: Negative book equity x negative ROE must NEVER produce positive earnings in compute_pb_grid
+    pb_neg = compute_pb_grid(
+        entry_price_usd=5.0,
+        starting_book_equity_m=100.0,
+        diluted_shares_m=20.0,
+        scenarios={
+            "bear": {"roe": -0.50, "payout_ratio": 0.0, "terminal_g": 0.0, "exit_pb": 0.5, "annual_buyback_usd_m": 40.0},
+            "base": {"roe": 0.10, "payout_ratio": 0.0, "terminal_g": 0.02, "exit_pb": 1.0, "annual_buyback_usd_m": 0.0},
+            "bull": {"roe": 0.15, "payout_ratio": 0.0, "terminal_g": 0.03, "exit_pb": 1.3, "annual_buyback_usd_m": 0.0},
+        },
+    )
+    assert pb_neg["scenarios"]["bear"]["year5_book_m"] == 0.0
+    assert pb_neg["scenarios"]["bear"]["terminal_price_usd"] == 0.0
 
+    # Bug #3 & #9: _compute_multiple_band filters price_report_date (10Y cap) and ValuationPack stamps per-metric dates
+    mock_t = _make_mock_ticker(sector="Technology", currency="USD", base_fcf=50_000_000.0)
+    mock_t.price.return_value = _FakeDF([{"report_date": "2026-11-23", "close": 10.0}])
+    mock_t.market_capitalization.return_value = _FakeDF([{"report_date": "2026-11-20", "market_capitalization": 350_000_000}])
+    mock_t.enterprise_value.return_value = _FakeDF([{"report_date": "2026-11-18", "enterprise_value": 280_000_000}])
+    mock_t.ttm_pe.return_value = _FakeDF([
+        {"price_report_date": "2010-05-01", "ttm_pe": 999.0},  # >10 years old — MUST be filtered out!
+        {"price_report_date": "2026-11-19", "ttm_pe": 12.5},
+    ])
+    mock_t.quarterly_income_statement.return_value = None
+    mock_t.annual_income_statement.return_value = None
+    mock_t.quarterly_balance_sheet.return_value = None
+    mock_t.annual_balance_sheet.return_value = None
+    mock_t.annual_cash_flow.return_value = None
+    mock_t.quarterly_cash_flow.return_value = None
+    vp = generate_valuation_pack("TEST", data_root=tmp_path, ticker_obj=mock_t)
+    vp_txt = vp.path.read_text(encoding="utf-8")
+    assert "999.00x" not in vp_txt
+    assert "| Enterprise Value (USD) | USD 280.00M | `[Market Data: DefeatBeta, 2026-11-18]` |" in vp_txt
+    assert "| TTM P/E | 12.50x | `[Market Data: DefeatBeta, 2026-11-19]` |" in vp_txt
 
+    # Bug #4: UTF-8 decoding (no mojibake) & nested HTML tables preserved cleanly
+    from sec_downloader import _decode_http_text
+    utf8_resp = MagicMock()
+    utf8_resp.content = "Qfin’s revenue — €100M".encode("utf-8")
+    utf8_resp.text = utf8_resp.content.decode("latin-1")  # simulates requests' ISO-8859-1 fallback!
+    assert _decode_http_text(utf8_resp) == "Qfin’s revenue — €100M"
+
+    nested_html = (
+        "<table><tr><th>Item</th><th>2025</th></tr>"
+        "<tr><td>Outer <table><tr><td>InnerVal</td><td>42</td></tr></table></td><td>100</td></tr></table>"
+    )
+    nested_md = html_to_markdown(nested_html)
+    assert "Outer" in nested_md and "InnerVal" in nested_md and "42" in nested_md and "100" in nested_md
+
+    # Bug #5: markdown_cleanup preserves distinct year columns with identical values and preserves negative sign
+    tbl_years = "\n".join([
+        "| Metric | 2024 | 2025 |",
+        "| --- | --- | --- |",
+        "| Debt | 0 | 0 |",
+        "| Shares | 100 | 100 |",
+    ])
+    cleaned_yrs = cleanup_markdown_tables(tbl_years)
+    assert "| Metric | 2024 | 2025 |" in cleaned_yrs
+
+    tbl_signs = "\n".join([
+        "| Metric | Val | Val |",
+        "| --- | --- | --- |",
+        "| Gain/Loss | (1,000) | 1,000 |",
+        "| Cash | (500) | 500 |",
+    ])
+    cleaned_signs = cleanup_markdown_tables(tbl_signs)
+    assert "(1,000)" in cleaned_signs and "| 1,000 |" in cleaned_signs
+
+    # Bug #7: Catalog Oracle only prunes pre-IPO (< earliest), NEVER interior DefeatBeta gaps
+    qm_tr = QuotaManager(quota_file=tmp_path / ".quota_tr.json")
+    av_seen = []
+
+    def fake_db_gap(ticker, cutoff_year, skip_quarters, log, catalog_out=None):
+        if catalog_out is not None:
+            # Earliest is Q1 2025, Q3 2025 is missing in DefeatBeta (interior gap!)
+            catalog_out.update({(2025, 1), (2025, 2), (2025, 4), (2026, 1), (2026, 2), (2026, 3)})
+        return [
+            TranscriptRecord(ticker, yr, q, "defeatbeta", "Body " * 50)
+            for (yr, q) in sorted(catalog_out)
+        ], "Fetched 6"
+
+    def fake_av_gap(ticker, target_quarters, api_key, quota, log, **kwargs):
+        av_seen.extend(target_quarters)
+        return [], "Fetched 0"
+
+    with patch("transcript_providers.fetch_from_defeatbeta", side_effect=fake_db_gap), \
+         patch("transcript_providers.fetch_from_alphavantage", side_effect=fake_av_gap):
+        download_transcripts(
+            ticker="GAP",
+            num_years=2,
+            providers=["defeatbeta", "alphavantage"],
+            api_keys={"alphavantage": "k2"},
+            quota_manager=qm_tr,
+            data_root=tmp_path,
+        )
+    assert (2025, 3) in av_seen  # Interior gap MUST be passed to Alpha Vantage!
+
+    # Bug #6: datamule underscore metadata keys (`filing_date`, `report_date`) are parsed cleanly
+    import sys
+    import types
+    _TICKER_CIK_CACHE["USCR"] = "0001234567"
+    today_yr = date.today().year
+
+    class _FakeSubUnderscore:
+        accession = "0001234567-26-000001"
+        metadata = types.SimpleNamespace(content={
+            "type": "6-K",
+            "report_date": f"{today_yr}-06-30",
+            "filing_date": f"{today_yr}-08-15",
+            "accession_number": "0001234567-26-000001",
+        })
+
+        def __iter__(self):
+            return iter([types.SimpleNamespace(type="6-K", content="<h1>Q2 Update</h1>")])
+
+    class _FakePortUnderscore:
+        def __init__(self, path):
+            self.path = path
+
+        def download_submissions(self, **kwargs):
+            pass
+
+        def __iter__(self):
+            return iter([_FakeSubUnderscore()])
+
+    fake_dm_u = types.ModuleType("datamule")
+    fake_dm_u.Portfolio = _FakePortUnderscore
+    with patch.dict(sys.modules, {"datamule": fake_dm_u}):
+        res_u = download_and_convert_sec_filings(
+            ticker="USCR",
+            form_codes=["6-K"],
+            num_years=1,
+            data_root=tmp_path,
+        )
+    assert len(res_u.converted_files) == 1
+    u_body = res_u.converted_files[0].read_text(encoding="utf-8")
+    assert f"filing_date: {today_yr}-08-15" in u_body
+    assert f"period: {today_yr}-06-30" in u_body
+
+    # Bug #12: Corrupted null sections in .quota_state.json never crash QuotaManager
+    bad_qfile = tmp_path / ".corrupt_quota.json"
+    bad_qfile.write_text('{"roic": null, "alphavantage": null, "firecrawl": "broken"}', encoding="utf-8")
+    qm_ok = QuotaManager(quota_file=bad_qfile)
+    assert qm_ok.alphavantage_remaining() == 25
+    assert qm_ok.firecrawl_remaining() == 1000

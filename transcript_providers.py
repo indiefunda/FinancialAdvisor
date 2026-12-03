@@ -751,12 +751,12 @@ def download_transcripts(
                 earliest = min(catalog)
                 pruned = []
                 for q_key in list(_missing()):
-                    if q_key < earliest or (q_key != latest_target and q_key not in catalog):
+                    if q_key < earliest:
                         unavailable.add(q_key)
                         pruned.append(q_key)
                 if pruned:
                     _log(
-                        f"  [Catalog Oracle] Marked {len(pruned)} historical quarter(s) as "
+                        f"  [Catalog Oracle] Marked {len(pruned)} pre-IPO historical quarter(s) as "
                         "unavailable upstream (saves Alpha Vantage / Firecrawl quota)."
                     )
 

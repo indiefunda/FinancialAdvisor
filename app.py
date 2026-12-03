@@ -729,6 +729,7 @@ with tab_ai:
                 "Attach Local Files to DeepSeek Context (1M-token window)",
                 options=list(file_map.keys()),
                 default=default_selected,
+                key=f"ai_files_{ai_ticker}",
                 help="Attaching ValuationPack.md + CompanyBrief.md + Peers.md + 20-F/10-K + latest quarterly releases + 4 transcripts gives DeepSeek everything needed for your USD 5-Year Valuation Protocol.",
             )
             chosen_files = [file_map[lbl] for lbl in chosen_labels]
@@ -761,7 +762,7 @@ with tab_ai:
                 )
                 vp1, vp2 = st.columns(2)
                 with vp1:
-                    div_wht = st.number_input("Dividend Withholding Tax (%)", 0.0, 50.0, 10.0, 1.0, key="vp_wht")
+                    div_wht = st.number_input("Dividend Withholding Tax (%)", 0.0, 50.0, 10.0, 1.0, key=f"vp_wht_{ai_ticker}")
                     adr_fee = st.text_input("Annual ADR / Custody Fee (USD/sh)", value="0.00", key=f"vp_adr_{ai_ticker}")
                 with vp2:
                     spot_price_ov = st.text_input(
@@ -905,6 +906,9 @@ with tab_ai:
                 st.success(" | ".join(badge_parts))
                 if last_res.finish_reason == "length":
                     st.warning("Output hit the token cap (`finish_reason=length`). You can ask DeepSeek in the chat below to continue from where it stopped.")
+                trunc_notes = getattr(last_res, "truncated_notes", None) or []
+                if trunc_notes:
+                    st.warning("Context budget trimmed large file(s): " + "; ".join(trunc_notes))
                 if last_res.saved_path:
                     st.caption(f"Saved memo: `{last_res.saved_path}`")
                 act1, act2 = st.columns([1, 1])

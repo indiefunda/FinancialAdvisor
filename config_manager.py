@@ -234,17 +234,32 @@ class QuotaManager:
 
     def _rollover(self, state: Dict[str, Any]) -> None:
         now = time.time()
-        roic_ts = state.setdefault("roic", {}).get("timestamps", [])
-        state["roic"]["timestamps"] = [t for t in roic_ts if now - t < 65.0]
+        roic = state.get("roic")
+        if not isinstance(roic, dict):
+            roic = {"timestamps": []}
+            state["roic"] = roic
+        roic_ts = roic.get("timestamps")
+        if not isinstance(roic_ts, list):
+            roic_ts = []
+        roic["timestamps"] = [
+            float(t) for t in roic_ts
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and now - float(t) < 65.0
+        ]
 
         today = self._today_utc()
-        av = state.setdefault("alphavantage", {"date": today, "used": 0})
+        av = state.get("alphavantage")
+        if not isinstance(av, dict):
+            av = {"date": today, "used": 0}
+            state["alphavantage"] = av
         if av.get("date") != today:
             av["date"] = today
             av["used"] = 0
 
         month = self._month_utc()
-        fc = state.setdefault("firecrawl", {"month": month, "credits_used": 0})
+        fc = state.get("firecrawl")
+        if not isinstance(fc, dict):
+            fc = {"month": month, "credits_used": 0}
+            state["firecrawl"] = fc
         if fc.get("month") != month:
             fc["month"] = month
             fc["credits_used"] = 0

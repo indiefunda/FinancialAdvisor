@@ -67,6 +67,18 @@ def _column_is_currency_spacer(col: List[str]) -> bool:
     return has_symbol
 
 
+def _normalize_cell_value(cell: str) -> str:
+    """Normalize a cell for duplicate detection while preserving negative sign (`(1,000)` != `1,000`)."""
+    s = cell.strip()
+    if not s:
+        return ""
+    is_neg = (s.startswith("(") and s.endswith(")")) or s.startswith("-") or s.startswith("−")
+    core = re.sub(r"[\$€£¥,\s\(\)\-−]+", "", s)
+    if not core:
+        return ""
+    return f"-{core}" if is_neg else core
+
+
 def _choose_column_to_drop(left_cells: List[str], right_cells: List[str]) -> Optional[str]:
     """Compare two adjacent data columns (excluding separator rows).
 
@@ -87,6 +99,13 @@ def _choose_column_to_drop(left_cells: List[str], right_cells: List[str]) -> Opt
     if right_is_spacer and not left_is_spacer:
         return "right"
 
+    # Never drop a column as a duplicate if the header cells are distinct non-empty labels
+    # (e.g., "2024" vs "2025" that happen to share identical numbers in a short table).
+    l_hdr = _normalize_cell_value(left_cells[0])
+    r_hdr = _normalize_cell_value(right_cells[0])
+    if l_hdr and r_hdr and l_hdr.lower() != r_hdr.lower():
+        return None
+
     # Case 2: Both columns contain near-identical values (e.g. "$1,234" vs "1,234")
     n_data_rows = 0
     n_same = 0
@@ -104,8 +123,8 @@ def _choose_column_to_drop(left_cells: List[str], right_cells: List[str]) -> Opt
         if r_strip and not _is_empty_or_decoration(r_strip):
             right_nonempty += 1
 
-        l_norm = re.sub(r"[()\$€£¥,\s]+", "", l_strip)
-        r_norm = re.sub(r"[()\$€£¥,\s]+", "", r_strip)
+        l_norm = _normalize_cell_value(l_strip)
+        r_norm = _normalize_cell_value(r_strip)
         if l_norm and r_norm and l_norm == r_norm:
             n_same += 1
 
